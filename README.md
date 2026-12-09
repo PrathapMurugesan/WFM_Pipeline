@@ -26,10 +26,17 @@ s3://nhai-dhms-uat/wfm_reports/staging/wfm/reports/<report id>/D1/1793260589326-
 ## How a survey gets processed
 ```
 wfm_trigger.py  (cron, every 15 min - deploy/install_cron.sh)
-  1. Postgres   wfm_survey_schedule (id = survey id = S3 folder name), current_status = 'Survey Final Approved'
+  1. Postgres   ready (the 'How to fetch approved survey data' doc):
+                - wfm_survey_schedule.current_status = 'Survey Final Approved'
+                - AND wfm_report D1, D2, D3, D4 each current_status = 'REPORT_APPROVED' (newest row per type)
+                - AND no FAILED / ERRORED validation (vendor_submission_validation; a run checks a group of slots,
+                  so each slot's newest run counts; no validation run = goes on)
   2. once only  output/state/wfm_trigger_state.json + processed_surveys.csv (also <output-s3>/state/):
                 a processed survey is never picked again; a failed one is retried (max 3)
-  3. source     s3://nhai-dhms-uat/wfm_reports/staging/wfm/reports/<survey id>/D1..D4 must be there
+  3. source     the current files of wfm_report_version (is_latest, not archived, no DISCREPANCY_SHEET /
+                DISCREPANCY_RESPONSE); their file_storage_path gives the folder (e.g. .../wfm/2026/reports/<id>/);
+                all must be there, else the survey waits (files_missing). Only these files are migrated.
+                No wfm_report_version rows -> s3://nhai-dhms-uat/wfm_reports/staging/wfm/reports/<survey id>/
   4. MIGRATE    copy to s3://dhms-new-stgae/NSV_Pipeline/wfm_reports/<survey id>/ - every zip unzipped (damaged
                 zip entries recovered, CRC-checked), upload timestamps removed, videos left out
                 (+ _manifests/<survey id>.json)                                               wfm_migrate.py
@@ -45,7 +52,10 @@ wfm_trigger.py  (cron, every 15 min - deploy/install_cron.sh)
   9. results + all logs -> s3://dhms-new-stgae/NSV_Pipeline/ ; survey marked processed
 ```
 Settings (environment): `NSV_OUTPUT_S3` (results), `NSV_STAGE_S3` (migrated copy), `NSV_CDN_BASE_URL` (CDN),
-`NSV_REPORTS_S3_ROOT` (source). The rule is at the top of [`wfm_metadata.py`](wfm_metadata.py) (`FINAL_STATUSES`).
+`NSV_REPORTS_S3_ROOT` (source). The rule is at the top of [`wfm_metadata.py`](wfm_metadata.py):
+`NSV_WFM_REQUIRED_REPORTS` (default `D1,D2,D3,D4`; empty = status alone), `NSV_WFM_VALIDATION` (`not_failed` default,
+`passed` = must be PASSED and not stale, `warn` = only shown, `off`), `NSV_WFM_FILES_FROM` (`versions` default,
+`folder` = every file of the upload folder).
 
 ## Setup on EC2 (Ubuntu, once)
 ```bash

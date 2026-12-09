@@ -1,7 +1,7 @@
 # WFM pipeline – runbook (EC2, Ubuntu)
 
 What it does, every 15 minutes:
-**Postgres** (survey status *Survey Final Approved*, not processed before) → **migrate** the upload to the stage bucket
+**Postgres** (survey *Survey Final Approved*, D1–D4 *REPORT_APPROVED*, no failed validation, not processed before) → **migrate** the upload to the stage bucket
 (unzip, no videos) → **bronze** → **silver** → **images to the CDN** (`image_url`) → **gold** → results + logs to S3 →
 survey marked **processed** (never picked again).
 
@@ -61,7 +61,10 @@ curl -s -o /dev/null -w "CDN %{http_code}\n" https://nhaidhms-stage-api.dic.org.
 ```bash
 .venv/bin/python wfm_trigger.py --dry-run
 ```
-Shows every survey: `NEW` = would be processed now; `skip … status '…'` = not Final Approved yet;
+Shows every survey: `NEW` = would be processed now (next line: the current files of `wfm_report_version`);
+`skip … status '…'` = not Final Approved yet; `skip … D3: REPORT_SUBMITTED (needs REPORT_APPROVED)` = a report not
+approved; `skip … validation: FAILED (…)` = a failed validation slot; `files_missing` = a current file not in S3;
+`no_reports` in the summary = Final Approved but no wfm_report rows (older surveys);
 `already_processed` in the summary = done before.
 
 ## 6. Run once by hand

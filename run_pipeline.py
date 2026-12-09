@@ -341,7 +341,15 @@ def _run(args, ctx):
         log("======== MIGRATE (copy to stage, unzip, no videos) ========")
         try:
             import wfm_migrate
-            manifest = wfm_migrate.migrate(o.source, survey_id, o.stage_s3, log=log)
+            current = None                    # the current files (wfm_report_version), saved by the trigger / lookup
+            meta_path = out / "metadata" / f"{survey_id}.json"
+            if meta_path.is_file():
+                current = json.loads(meta_path.read_text(encoding="utf-8")).get("current_files")
+            source = o.source
+            if current and REPORT_ID.match(str(o.source).strip()):    # a bare survey id: the folder of its files
+                import wfm_trigger                                     # (e.g. .../wfm/2026/reports/<id>/)
+                source = wfm_trigger.upload_location(survey_id, current)
+            manifest = wfm_migrate.migrate(source, survey_id, o.stage_s3, log=log, current_files=current)
         except Exception as e:
             log(f"MIGRATE failed: {type(e).__name__}: {e} - stopped")
             return 1

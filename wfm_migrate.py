@@ -52,13 +52,22 @@ class Writer:
         return f"{self.root}/{rel}".rstrip("/")
 
 
-def migrate(source, survey_id, dest=DEFAULT_DEST, log=print):
-    """Copy + unzip one survey. Returns the manifest (dict); manifest['location'] is the migrated copy."""
+def migrate(source, survey_id, dest=DEFAULT_DEST, log=print, current_files=None):
+    """Copy + unzip one survey. Returns the manifest (dict); manifest['location'] is the migrated copy.
+    current_files: wfm_report_version rows of the current files (wfm_metadata.current_files): only those are copied
+    (+ the side files of a shapefile); None = every file of the upload folder. A listed file not there -> error."""
     from main import resolve_source                     # bronze/main.py: report id -> s3 location
     from nsv.storage import ReportStorage
 
     location, _ = resolve_source(source)
-    upload = ReportStorage.open(location)
+    keep = None if current_files is None else [f["file_storage_path"] for f in current_files if f.get("file_storage_path")]
+    upload = ReportStorage.open(location, keep, survey_id)
+    if upload.missing:
+        raise RuntimeError(f"{len(upload.missing)} current file(s) of wfm_report_version not in {upload.describe()}: "
+                           f"{upload.missing[:5]}")
+    if keep is not None:
+        log(f"  wfm_report_version: {len(keep)} current file(s); {len(upload.excluded)} other file(s) of the folder "
+            f"left out (older / archived / discrepancy uploads)")
     if not upload.folders:
         raise RuntimeError(f"no deliverable folder (D1..D4) in {upload.describe()}")
     out = Writer(dest)
@@ -66,7 +75,9 @@ def migrate(source, survey_id, dest=DEFAULT_DEST, log=print):
     manifest = {"survey_id": survey_id, "source": upload.describe(), "location": out.url(survey_id),
                 "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "deliverable_folders": dict(upload.folders), "zips": getattr(upload, "zips", []),
-                "files": [], "skipped_videos": [], "unreadable": []}
+                "files": [], "skipped_videos": [], "unreadable": [],
+                "selected_by": "folder" if keep is None else "wfm_report_version",
+                "current_files": current_files, "not_current_left_out": upload.excluded}
     log(f"MIGRATE {upload.describe()} -> {out.url(survey_id)}  ({len(files)} file(s) after unzipping)")
 
     def copy(path):

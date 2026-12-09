@@ -89,6 +89,49 @@ class LocalStorage:
         target.write_bytes(data)
 
 
+def _key_rel(key, survey_id=None):
+    """A file_storage_path (S3 key, or s3:// URL) -> the path below the survey folder ('D1/1793...-x.xlsx'), or the
+    whole key when the survey id is not in it."""
+    k = str(key or "").strip().replace("\\", "/")
+    if k.startswith("s3://"):
+        k = k[5:].partition("/")[2]
+    k = k.lstrip("/")
+    if survey_id and f"{survey_id}/" in k:
+        k = k.split(f"{survey_id}/", 1)[1]
+    return k
+
+
+def select_current(raw_paths, keys, survey_id=None):
+    """(kept raw paths, excluded raw paths, listed keys not found) - raw paths relative to the upload folder.
+    A key matches the raw path below the survey folder, else (key without the survey id) by file name; the side
+    files of a matched file (same folder + stem, another extension) are kept too."""
+    raw_paths = list(raw_paths)
+    by_name = {}
+    for p in raw_paths:
+        by_name.setdefault(PurePosixPath(p).name, []).append(p)
+    raw_set, kept, missing = set(raw_paths), set(), []
+    for key in keys:
+        rel = _key_rel(key, survey_id)
+        if rel in raw_set:
+            kept.add(rel)
+        elif len(by_name.get(PurePosixPath(rel).name, [])) == 1:
+            kept.add(by_name[PurePosixPath(rel).name][0])
+        else:
+            missing.append(str(key))
+
+    def stem(p):                                          # folder + file name without timestamp and extension
+        pp = PurePosixPath(p)
+        return (pp.parent.as_posix(), PurePosixPath(split_upload_name(pp.name)[0]).stem.lower())
+    listed_ext = {}
+    for p in kept:
+        listed_ext.setdefault(stem(p), set()).add(PurePosixPath(p).suffix.lower())
+    for p in raw_paths:
+        s, ext = stem(p), PurePosixPath(p).suffix.lower()
+        if p not in kept and s in listed_ext and ext not in listed_ext[s] and ext != ".zip":
+            kept.add(p)
+    return sorted(kept), sorted(set(raw_paths) - kept), missing
+
+
 # =============================================================================
 # Input: the uploaded report
 # =============================================================================
@@ -102,12 +145,18 @@ class ReportStorage:
     """
 
     @staticmethod
-    def open(location):
+    def open(location, keep=None, survey_id=None):
+        """keep: the S3 keys of the current files (wfm_report_version); None = every file of the folder."""
         if str(location).startswith("s3://"):
-            return S3ReportStorage(str(location))
-        return LocalReportStorage(location)
+            return S3ReportStorage(str(location), keep, survey_id)
+        return LocalReportStorage(location, keep, survey_id)
 
-    def _build(self, listing):
+    def _build(self, listing, keep=None, survey_id=None):
+        self.excluded, self.missing = [], []
+        if keep is not None:                              # only the current files (+ side files of a shapefile)
+            kept, self.excluded, self.missing = select_current([p for p, _ in listing], keep, survey_id)
+            kept = set(kept)
+            listing = [(p, s) for p, s in listing if p in kept]
         self.folders, self.duplicates, self.other, self.superseded = {}, [], set(), []
         self._files, self._stamps, self._sizes = {}, {}, {}
         tops = sorted({p.split("/")[0] for p, _ in listing if "/" in p})
@@ -302,12 +351,13 @@ class ReportStorage:
 
 
 class LocalReportStorage(ReportStorage):
-    def __init__(self, folder):
+    def __init__(self, folder, keep=None, survey_id=None):
         root = Path(folder).resolve()
         if sys.platform == "win32" and not str(root).startswith("\\\\?\\"):
             root = Path("\\\\?\\" + str(root))            # vendor paths can exceed 260 characters
         self.root = root
-        self._build([(p.relative_to(root).as_posix(), p.stat().st_size) for p in root.rglob("*") if p.is_file()])
+        self._build([(p.relative_to(root).as_posix(), p.stat().st_size) for p in root.rglob("*") if p.is_file()],
+                    keep, survey_id)
 
     def describe(self):
         return f"local:{str(self.root).removeprefix(chr(92) * 2 + '?' + chr(92))}"
@@ -329,7 +379,7 @@ class S3ReportStorage(ReportStorage):
     """s3://bucket/prefix/<report id>/ - listed once; files are read on demand. Credentials: the usual AWS
     chain (environment, ~/.aws, the instance's IAM role) - never in this code."""
 
-    def __init__(self, url):
+    def __init__(self, url, keep=None, survey_id=None):
         import boto3                                      # only needed for S3
         self.bucket, _, prefix = url[len("s3://"):].partition("/")
         self.prefix = prefix if prefix.endswith("/") else prefix + "/"
@@ -341,7 +391,7 @@ class S3ReportStorage(ReportStorage):
                     listing.append((obj["Key"][len(self.prefix):], obj["Size"]))
         if not listing:
             raise FileNotFoundError(f"nothing under s3://{self.bucket}/{self.prefix} (check the report id / access)")
-        self._build(listing)
+        self._build(listing, keep, survey_id)
 
     def describe(self):
         return f"s3://{self.bucket}/{self.prefix}"

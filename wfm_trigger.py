@@ -12,10 +12,13 @@ wfm_trigger.py - process every WFM survey that is 'Survey Final Approved' and no
 
 Each run:
   1. Postgres: every NSV survey (wfm_survey_schedule) + its wfm_report rows                (wfm_metadata.list_surveys)
-  2. picked: current_status 'Survey Final Approved'                                        (wfm_metadata.eligibility)
+  2. picked (the 'How to fetch approved survey data' doc, wfm_metadata.eligibility): current_status 'Survey Final
+     Approved' AND D1..D4 REPORT_APPROVED AND no FAILED / ERRORED validation slot (NSV_WFM_VALIDATION)
   3. processed log: a survey that was processed (ok / problems) is NEVER processed again; a failed one is
      retried on the next run, up to MAX_ATTEMPTS times
-  4. S3: the upload must be there - nhai-dhms-uat/.../reports/<survey id>/ with D1..D4
+  4. S3: the current files (wfm_report_version: is_latest, not archived, no discrepancy upload; their
+     file_storage_path gives the folder, e.g. .../wfm/2026/reports/<survey id>/) must all be there, else the survey
+     waits (files_missing); no wfm_report_version rows -> .../reports/<survey id>/ as before
   5. run_pipeline.py: MIGRATE to dhms-new-stgae (unzip, no videos) -> BRONZE -> SILVER -> images to the CDN ->
      GOLD -> [Postgres push: not active yet] -> results + logs to <output-s3>
   6. processed log: output/state/wfm_trigger_state.json + processed_surveys.csv, also in <output-s3>/state/
@@ -102,33 +105,77 @@ def _s3():
 # =============================================================================
 # S3: is the upload there, and what does it look like now?
 # =============================================================================
-def s3_upload(survey_id):
-    """{'location', 'deliverables': ['d1', ...], 'files', 'newest'} of reports/<survey id>/ (None if nothing there)."""
+def upload_location(survey_id, files=None):
+    """The upload folder of the survey: from the S3 keys of its current files (wfm_report_version.file_storage_path,
+    e.g. wfm_reports/staging/wfm/2026/reports/<id>/D1/x.xlsx -> s3://<uploads bucket>/.../2026/reports/<id>/), else
+    <REPORTS_S3_ROOT>/<survey id>/."""
     import settings                                   # bronze/settings.py: REPORTS_S3_ROOT
+    from nsv.storage import _key_rel
+    root = settings.REPORTS_S3_ROOT.rstrip("/")
+    for f in files or []:
+        key = str(f.get("file_storage_path") or "")
+        if key.startswith("s3://"):
+            key = key[5:]
+            bucket, _, key = key.partition("/")
+        else:
+            bucket = root[5:].partition("/")[0] if root.startswith("s3://") else None
+        key = key.lstrip("/")
+        if bucket and f"{survey_id}/" in key and _key_rel(key, survey_id) != key:
+            return f"s3://{bucket}/{key.split(f'{survey_id}/', 1)[0]}{survey_id}/"
+    return f"{root}/{survey_id}/"
+
+
+def s3_upload(survey_id, location=None):
+    """{'location', 'deliverables': ['d1', ...], 'files', 'newest', 'keys'} of the upload folder (None if nothing
+    there); location default <REPORTS_S3_ROOT>/<survey id>/."""
     from nsv.storage import DELIVERABLE_FOLDER
-    location = settings.REPORTS_S3_ROOT.rstrip("/") + f"/{survey_id}/"
+    location = location or upload_location(survey_id)
     bucket, _, prefix = location[5:].partition("/")
-    files, newest, found = 0, None, set()
+    files, newest, found, keys = 0, None, set(), []
     for page in _s3().get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             if obj["Key"].endswith("/"):
                 continue
             files += 1
+            keys.append(obj["Key"][len(prefix):])
             stamp = obj["LastModified"].isoformat()
             newest = max(newest or stamp, stamp)
             top = obj["Key"][len(prefix):].split("/")[0]
             m = DELIVERABLE_FOLDER.match(top)
             if m:
                 found.add(f"d{m.group(1)}")
-    return {"location": location, "deliverables": sorted(found), "files": files, "newest": newest} if files else None
+    return {"location": location, "deliverables": sorted(found), "files": files, "newest": newest,
+            "keys": keys} if files else None
+
+
+def current_files_check(survey_id, upload, files, validation):
+    """(skip reason or None, text): every current file in the upload folder (else files_missing), and with
+    NSV_WFM_VALIDATION=passed a verdict older than the current files (stale_validation)."""
+    import wfm_metadata
+    from nsv.storage import select_current
+    if files is None:
+        return None, "files: whole upload folder (no wfm_report_version / NSV_WFM_FILES_FROM=folder)"
+    if not files:
+        return None, "files: no current wfm_report_version row - whole upload folder"
+    keys = [f["file_storage_path"] for f in files if f.get("file_storage_path")]
+    _, left_out, missing = select_current(upload.get("keys", []), keys, survey_id)
+    if missing:
+        return "files_missing", (f"{len(missing)} of {len(keys)} current file(s) (wfm_report_version) not in "
+                                 f"{upload['location']}: {missing[:3]}")
+    stale = wfm_metadata.validation_staleness(validation, files)
+    text = f"files {len(keys)} current (wfm_report_version), {len(left_out)} other upload(s) left out" + (
+        f"; validation verdict {stale}" if stale else "")
+    if stale and stale.startswith("stale") and wfm_metadata.VALIDATION_MODE == "passed":
+        return "stale_validation", f"validation verdict {stale} - waits for a new validation run"
+    return None, text
 
 
 # =============================================================================
 # One trigger run
 # =============================================================================
-def run_survey(survey, details, o, out):
-    """run_pipeline.py for one survey; returns its exit code."""
-    cmd = [sys.executable, str(ROOT / "run_pipeline.py"), details["survey_id"], "--report-id", details["survey_id"],
+def run_survey(survey, details, o, out, location=None):
+    """run_pipeline.py for one survey (location: its upload folder); returns its exit code."""
+    cmd = [sys.executable, str(ROOT / "run_pipeline.py"), location or details["survey_id"], "--report-id", details["survey_id"],
            "--zone", details["zone"], "--phase", details["phase"], "--cycle", details["cycle"],
            "--upc", details["upc"], "--no-db", "--output", str(out)]
     for flag in ("output_s3", "project_master", "tracker"):
@@ -182,11 +229,15 @@ def main(args):
     for item in surveys:
         sched, reports = item["schedule"], item["reports"]
         sid = str(sched.get("id"))
-        ok, why = wfm_metadata.eligibility(sched, reports)
+        ok, why = wfm_metadata.eligibility(sched, reports, item.get("validation"))
         if not ok and not o.force:
-            counts["not_ready"] = counts.get("not_ready", 0) + 1
-            if o.survey or o.dry_run:
-                log(f"  skip {sid}: not ready - {'; '.join(why)}")
+            # final approved, but not one wfm_report row (older surveys): no_reports; status not final: not_ready -
+            # both counted only; final approved and a report / the validation not ready: logged (why it waits)
+            action = "no_reports" if all(str(r).endswith(": no report") for r in why) else "not_ready"
+            counts[action] = counts.get(action, 0) + 1
+            quiet = action == "no_reports" or str(why[0]).startswith("status '")
+            if o.survey or o.dry_run or not quiet:
+                log(f"  skip {sid}: {action} - {'; '.join(why)}")
             continue
         last = state.get(sid)
         if not o.force and not o.reprocess and last.get("status") in DONE:
@@ -203,31 +254,48 @@ def main(args):
             log(f"  skip {sid}: {missing} empty in wfm_survey_schedule")
             continue
         try:
-            upload = s3_upload(sid)
+            files = wfm_metadata.current_files(sid)
+        except Exception as e:
+            log(f"  skip {sid}: cannot read wfm_report_version ({type(e).__name__}: {e})")
+            counts["db_error"] = counts.get("db_error", 0) + 1
+            continue
+        try:
+            upload = s3_upload(sid, upload_location(sid, files))
         except Exception as e:
             log(f"  skip {sid}: cannot list S3 ({type(e).__name__}: {e})")
             counts["s3_error"] = counts.get("s3_error", 0) + 1
             continue
         if not upload:
             counts["not_in_s3"] = counts.get("not_in_s3", 0) + 1
-            log(f"  skip {sid}: final approved, but nothing in S3 yet")
+            log(f"  skip {sid}: final approved, but nothing in {upload_location(sid, files)} yet")
             continue
+        skip, files_info = current_files_check(sid, upload, files, item.get("validation"))
+        if skip and not o.force:
+            counts[skip] = counts.get(skip, 0) + 1
+            log(f"  skip {sid}: {skip} - {files_info}")
+            continue
+        if skip == "files_missing":                              # --force: what the folder has
+            files, files_info = None, f"FORCED although {files_info} - whole upload folder"
         fp = wfm_metadata.fingerprint(sched, reports) + f"|s3:{upload['files']}:{upload['newest']}"
         reason = "forced" if o.force else "again" if o.reprocess and last.get("status") in DONE else (
             "retry" if last.get("status") == "failed" else "new")
         log(f"  {reason.upper():8} {sid}  UPC {details['upc']}  zone {details['zone']}  phase {details['phase']}  cycle {details['cycle']}  "
-            f"S3 {upload['files']} file(s) {upload['deliverables']}")
+            f"S3 {upload['files']} file(s) {upload['deliverables']} in {upload['location']}"
+            + (f"  validation {wfm_metadata.validation_text(item.get('validation'))}"
+               if wfm_metadata.VALIDATION_MODE != "off" else ""))
+        log(f"           {files_info}")
         if o.dry_run:
             counts["would_run"] = counts.get("would_run", 0) + 1
             continue
         meta_file = out / "metadata" / f"{sid}.json"          # the Postgres rows of this run (wfm_ids.py reads 'details')
         meta_file.parent.mkdir(parents=True, exist_ok=True)
-        meta_file.write_text(json.dumps({"survey_id": sid, "schedule": [sched], "reports": reports, "details": details},
+        meta_file.write_text(json.dumps({"survey_id": sid, "schedule": [sched], "reports": reports, "details": details,
+                                         "validation": item.get("validation"), "current_files": files},
                                         indent=2, ensure_ascii=False, default=str), encoding="utf-8")
         attempts = (last.get("attempts", 0) + 1) if last.get("status") == "failed" and not (o.force or o.reprocess) else 1
         state.put(sid, status="running", started_at=now(), fingerprint=fp, attempts=attempts, upc=details["upc"])
         started = datetime.now()
-        code = run_survey(item, details, o, out)
+        code = run_survey(item, details, o, out, upload["location"])
         status = PIPELINE_STATUS.get(code, "failed")
         state.put(sid, status=status, exit_code=code, finished_at=now(), minutes=round((datetime.now() - started).seconds / 60, 1),
                   run_date=started.strftime("%Y-%m-%d"), zone=details["zone"], phase=details["phase"],
